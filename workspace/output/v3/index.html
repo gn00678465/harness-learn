@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="zh-TW" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harness 設計技術文章 ── 長時間應用程式開發的多智能體架構</title>
+  <meta name="description" content="Anthropic 工程師 Prithvi Rajasekaran 關於 Harness 多智能體架構（Planner → Generator → Evaluator）的技術深度文章，繁體中文翻譯版。" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- Reading Progress Bar -->
+  <div
+    id="progress-bar"
+    role="progressbar"
+    aria-label="閱讀進度"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    aria-valuenow="0"
+  ></div>
+
+  <!-- TOC Mobile Overlay -->
+  <div id="toc-overlay" aria-hidden="true"></div>
+
+  <!-- Top Nav -->
+  <nav id="top-nav" aria-label="頁面導覽">
+    <span class="nav-brand">HARNESS // ANTHROPIC</span>
+    <div class="nav-right">
+      <button
+        id="toc-toggle"
+        aria-label="開啟目錄導覽"
+        aria-expanded="false"
+        aria-controls="toc-sidebar"
+      >
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true" focusable="false">
+          <rect y="1" width="14" height="1.5" rx="0.75"/>
+          <rect y="6.25" width="14" height="1.5" rx="0.75"/>
+          <rect y="11.5" width="14" height="1.5" rx="0.75"/>
+        </svg>
+        目錄
+      </button>
+      <button
+        id="theme-toggle"
+        aria-label="切換至淺色模式"
+        aria-pressed="false"
+        title="切換深色/淺色模式"
+      >
+        <span class="theme-icon" aria-hidden="true">☀️</span>
+        <span class="theme-label">淺色</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Layout -->
+  <div class="layout">
+
+    <!-- Sidebar TOC -->
+    <aside
+      id="toc-sidebar"
+      aria-label="文章目錄"
+      aria-hidden="false"
+    >
+      <p class="toc-title">文章目錄</p>
+      <ul id="toc-list" role="list" aria-label="章節導覽清單"></ul>
+    </aside>
+
+    <!-- Main Content -->
+    <main id="main-content">
+
+      <!-- ════════════════════════════
+           ARTICLE HEADER
+           ════════════════════════════ -->
+      <header class="article-header">
+        <div class="article-tag">工程部落格 · Anthropic</div>
+        <h1 class="article-title">長時間應用程式開發的 Harness 設計</h1>
+        <p class="article-subtitle">
+          探討如何透過多智能體框架（Planner → Generator → Evaluator），讓 Claude 在長達數小時的程式開發任務中保持精準、穩定，並自我修正。
+        </p>
+        <div class="article-meta" role="contentinfo" aria-label="文章資訊">
+          <span class="meta-item">
+            <span class="meta-label">作者</span>
+            <span>Prithvi Rajasekaran</span>
+          </span>
+          <span class="meta-item">
+            <span class="meta-label">來源</span>
+            <span>Anthropic Engineering Blog</span>
+          </span>
+          <span class="meta-item">
+            <span class="meta-label">性質</span>
+            <span>繁體中文翻譯版（台灣用語）</span>
+          </span>
+          <span class="meta-item">
+            <span class="meta-label">主題</span>
+            <span>多智能體架構 · LLM 應用工程</span>
+          </span>
+        </div>
+
+        <!-- Core Summary Card -->
+        <div class="summary-card" role="complementary" aria-label="核心摘要">
+          <p class="summary-card-title">核心摘要</p>
+          <p>
+            這篇文章描述 Anthropic 工程師如何設計一套「Harness」多智能體框架，讓 Claude 能在長達六小時的程式開發任務中持續運作，同時維持品質與一致性。
+          </p>
+          <p>
+            架構的靈感來自 GAN（生成對抗網路）：<strong>Generator</strong> 負責實作，<strong>Evaluator</strong> 負責挑錯，<strong>Planner</strong> 統籌全局。這種「對抗式精進」機制讓系統能自動迭代、修正，最終產出品質遠超單一 Agent 獨跑的成果。
+          </p>
+          <p>
+            最新版本中，Opus 4.6 徹底消除了過去困擾長任務的「<code>context anxiety</code>（脈絡焦慮）」問題，讓整個流程更加穩定可靠。
+          </p>
+        </div>
+      </header>
+
+      <!-- ════════════════════════════
+           SECTION 1: 背景與動機
+           ════════════════════════════ -->
+      <section class="article-section" id="background" aria-labelledby="background-title">
+        <h2 class="section-title" id="background-title">背景與動機</h2>
+
+        <p>
+          這一切的起點，是我想為 Claude Code 建立一個前端設計技能（<code>frontend-design skill</code>）。目標很簡單：讓 Claude 能產出在設計品質上真正出色的前端介面，而不是那種千篇一律、看起來像 AI 生成的平庸作品。
+        </p>
+
+        <p>
+          問題在於——要評估「設計品質」，這個 benchmark 本身就很難定義。單純跑 unit test 沒有意義，你需要有人（或有東西）真正去<em>看</em>那個介面，然後判斷它好不好看、好不好用。
+        </p>
+
+        <p>
+          於是我開始思考：能不能用 AI 來評估 AI 的輸出？這個想法一直圍繞著我，直到某天我突然想到 GAN——生成對抗網路。在 GAN 的架構裡，Generator 負責生成假圖片，Discriminator 負責分辨真假。兩者相互對抗、彼此精進，最終產出品質驚人的生成結果。
+        </p>
+
+        <p>
+          如果我把 Claude 的開發流程也設計成這種「對抗式」架構，會怎麼樣？
+        </p>
+
+        <div class="callout callout-amber">
+          <p class="callout-label">核心問題</p>
+          <p>
+            我需要一個系統，能讓 Claude 在長達數小時的任務中持續生成高品質輸出——同時能自我檢測錯誤、自我修正，而不是越跑越歪。
+          </p>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════
+           SECTION 2: 架構設計
+           ════════════════════════════ -->
+      <section class="article-section" id="architecture" aria-labelledby="architecture-title">
+        <h2 class="section-title" id="architecture-title">多智能體架構設計</h2>
+
+        <!-- Architecture Flow Diagram -->
+        <figure class="arch-diagram" aria-label="Planner、Generator、Evaluator 三層架構流程圖">
+          <figcaption class="arch-title">PLANNER → GENERATOR → EVALUATOR 架構流程</figcaption>
+          <div class="arch-flow" role="img" aria-label="三個 Agent 依序串接：Planner 規劃任務、Generator 實作程式碼、Evaluator 評估品質並回饋">
+            <div class="arch-node planner">
+              <div class="arch-node-icon" aria-hidden="true">🗺️</div>
+              <div class="arch-node-label">Planner</div>
+              <div class="arch-node-desc">分解任務、制定衝刺計畫（Sprint Contract），分配給 Generator</div>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">
+              <span>→</span>
+            </div>
+            <div class="arch-node generator">
+              <div class="arch-node-icon" aria-hidden="true">⚙️</div>
+              <div class="arch-node-label">Generator</div>
+              <div class="arch-node-desc">依照計畫實作程式碼，每次衝刺完成後重置 context</div>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">
+              <span>→</span>
+            </div>
+            <div class="arch-node evaluator">
+              <div class="arch-node-icon" aria-hidden="true">🔍</div>
+              <div class="arch-node-label">Evaluator</div>
+              <div class="arch-node-desc">獨立評估輸出品質、發現 Bug、提供改進建議</div>
+            </div>
+          </div>
+          <div class="arch-feedback" aria-label="Evaluator 的評估結果回饋至 Planner，形成迭代迴路">
+            <div class="arch-feedback-line" aria-hidden="true"></div>
+            <span class="arch-feedback-text">↩ 評估結果回饋至 Planner，驅動下一輪迭代</span>
+            <div class="arch-feedback-line" aria-hidden="true"></div>
+          </div>
+        </figure>
+
+        <h3 class="subsection-title" id="gan-analogy">GAN 靈感：對抗式精進</h3>
+
+        <p>
+          這個架構的設計靈感，直接來自深度學習中的 GAN（生成對抗網路）。傳統 GAN 的兩個對手——Generator（生成器）和 Discriminator（判別器）——在相互競爭中持續提升彼此的能力。
+        </p>
+
+        <figure class="gan-analogy" aria-label="GAN 與 Harness 架構的類比比較">
+          <div class="gan-side gan-generator">
+            <div class="gan-side-type">GAN 世界</div>
+            <div class="gan-side-title">Generator（生成器）</div>
+            <div class="gan-side-desc">生成假圖片，試圖騙過 Discriminator</div>
+          </div>
+          <div class="gan-vs" aria-label="對比">≡</div>
+          <div class="gan-side gan-discriminator">
+            <div class="gan-side-type">Harness 世界</div>
+            <div class="gan-side-title">Evaluator（評估器）</div>
+            <div class="gan-side-desc">獨立審查程式碼，找出 Bug 與設計缺陷，不受 Generator 的「自我感覺良好」影響</div>
+          </div>
+        </figure>
+
+        <p>
+          Harness 架構的關鍵洞察是：如果讓同一個 Agent 既寫程式碼又自我審查，它往往會「自我感覺良好」——因為它只會用自己已知的方式去想問題。獨立的 Evaluator 才能跳脫這個盲點，用全新的視角審視輸出結果。
+        </p>
+
+        <h3 class="subsection-title" id="sprint-contract">Sprint Contract（衝刺契約）</h3>
+
+        <p>
+          每一輪的 Generator 執行，都由 Planner 事先制定一份「<code>Sprint Contract</code>（衝刺契約）」。這份契約明確定義：
+        </p>
+
+        <ul class="key-points" role="list" aria-label="Sprint Contract 的內容項目">
+          <li>這次衝刺要完成哪些具體任務</li>
+          <li>完成的驗收標準是什麼</li>
+          <li>Generator 被允許修改哪些檔案</li>
+          <li>需要保留哪些現有行為（不能破壞的部分）</li>
+        </ul>
+
+        <p>
+          有了 Sprint Contract，Generator 就不會在長時間的執行過程中「迷路」——它隨時知道自己的邊界在哪裡，任務完成後也能明確地回報「完成」或「遇到障礙」。
+        </p>
+
+        <h3 class="subsection-title" id="scoring">前端設計評分四大標準</h3>
+
+        <p>
+          Evaluator 在評估前端介面時，依照以下四個維度進行評分（各 10 分）：
+        </p>
+
+        <div class="scoring-grid" role="list" aria-label="前端設計評分四大標準">
+          <div class="scoring-card" role="listitem">
+            <div class="scoring-card-icon" aria-hidden="true">🎨</div>
+            <div class="scoring-card-name">設計品質</div>
+            <div class="scoring-card-desc">視覺美感、色彩搭配、排版一致性、整體精緻度</div>
+          </div>
+          <div class="scoring-card" role="listitem">
+            <div class="scoring-card-icon" aria-hidden="true">✨</div>
+            <div class="scoring-card-name">原創性</div>
+            <div class="scoring-card-desc">是否跳脫 AI 的慣性美學，呈現獨特的設計風格</div>
+          </div>
+          <div class="scoring-card" role="listitem">
+            <div class="scoring-card-icon" aria-hidden="true">🔨</div>
+            <div class="scoring-card-name">工藝</div>
+            <div class="scoring-card-desc">程式碼品質、CSS 技術運用、細節打磨程度</div>
+          </div>
+          <div class="scoring-card" role="listitem">
+            <div class="scoring-card-icon" aria-hidden="true">⚡</div>
+            <div class="scoring-card-name">功能性</div>
+            <div class="scoring-card-desc">互動功能是否正確運作、邊緣情況處理、無障礙設計</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════
+           SECTION 3: Context 管理
+           ════════════════════════════ -->
+      <section class="article-section" id="context" aria-labelledby="context-title">
+        <h2 class="section-title" id="context-title">Context 管理策略</h2>
+
+        <p>
+          長時間任務最棘手的問題之一，就是 context window 的管理。當 Agent 執行數小時的任務時，累積的對話歷史會越來越長，開始影響模型的判斷品質——這就是所謂的「<code>context anxiety</code>（脈絡焦慮）」。
+        </p>
+
+        <h3 class="subsection-title" id="context-reset">Context Reset 機制</h3>
+
+        <p>
+          Harness 的解決方案是在每次衝刺結束後，主動重置 Generator 的 context。每次新的衝刺，Generator 都是從一個乾淨的 context 開始，只帶著 Sprint Contract 和必要的背景資訊進入任務——而不是帶著數千個 token 的歷史負擔。
+        </p>
+
+        <p>
+          這個設計讓每次衝刺都能保持清晰的「工作記憶」，避免 Generator 在長時間執行後開始出現奇怪的行為（例如忘記早期的決策、或開始重複之前已做過的工作）。
+        </p>
+
+        <h3 class="subsection-title" id="compaction">Context Compaction（脈絡壓縮）</h3>
+
+        <p>
+          對於需要跨衝刺保留的關鍵資訊，系統使用「<code>compaction</code>（脈絡壓縮）」技術——將冗長的對話歷史濃縮成精確的摘要，既保留重要決策，又不佔用過多 context 空間。
+        </p>
+
+        <div class="callout callout-green">
+          <p class="callout-label">重大突破</p>
+          <p>
+            在最新版本中，<strong>Opus 4.6 徹底消除了 context anxiety 問題</strong>。即便在長達六小時的任務中，Opus 4.6 的判斷品質也不會因 context 過長而退化——這是架構穩定性的重大里程碑。
+          </p>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════
+           SECTION 4: 數據對比
+           ════════════════════════════ -->
+      <section class="article-section" id="data" aria-labelledby="data-title">
+        <h2 class="section-title" id="data-title">關鍵數據：成本與效益</h2>
+
+        <p>
+          Harness 架構確實比單一 Agent 更昂貴、耗時更長——但最終的輸出品質呈現出量級上的差異。
+        </p>
+
+        <!-- Cost Comparison -->
+        <div class="data-comparison" role="region" aria-label="Solo Agent 與 Full Harness 的費用與時間比較">
+          <div class="data-card solo">
+            <div class="data-card-type">Solo Agent（單人模式）</div>
+            <div class="data-value-time">20 分鐘</div>
+            <div class="data-value-cost">~$9 美元</div>
+            <div class="data-card-desc">單一 Claude 執行，沒有 Planner/Evaluator。速度快，但輸出品質波動大，難以自我修正。</div>
+          </div>
+          <div class="data-card full">
+            <div class="data-card-type">Full Harness（完整架構）</div>
+            <div class="data-value-time">6 小時</div>
+            <div class="data-value-cost">~$200 美元</div>
+            <div class="data-card-desc">完整三層架構執行，多輪迭代修正。耗時耗費，但產出品質穩定且遠超 Solo 模式。</div>
+          </div>
+        </div>
+
+        <h3 class="subsection-title" id="phase-breakdown">更新版 Harness 各階段耗時與費用分解</h3>
+
+        <div class="table-wrapper" role="region" aria-label="Harness 各執行階段的時間與費用明細表">
+          <table>
+            <caption style="display:none">Harness 執行階段耗時與費用分解</caption>
+            <thead>
+              <tr>
+                <th scope="col">執行階段</th>
+                <th scope="col">主要執行者</th>
+                <th scope="col">耗時</th>
+                <th scope="col">費用</th>
+                <th scope="col">備註</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>規劃（Planning）</td>
+                <td class="mono">Planner</td>
+                <td class="highlight">~15 分鐘</td>
+                <td class="highlight">~$8</td>
+                <td>分解任務、撰寫 Sprint Contract</td>
+              </tr>
+              <tr>
+                <td>衝刺 1–3（開發）</td>
+                <td class="mono">Generator</td>
+                <td class="highlight">~2.5 小時</td>
+                <td class="highlight">~$80</td>
+                <td>每次衝刺後 context reset</td>
+              </tr>
+              <tr>
+                <td>初步評估</td>
+                <td class="mono">Evaluator</td>
+                <td class="highlight">~30 分鐘</td>
+                <td class="highlight">~$25</td>
+                <td>獨立審查，發現 Bug 列表</td>
+              </tr>
+              <tr>
+                <td>修正迭代（Fix Sprints）</td>
+                <td class="mono">Generator</td>
+                <td class="highlight">~2 小時</td>
+                <td class="highlight">~$60</td>
+                <td>針對 Evaluator 報告修正</td>
+              </tr>
+              <tr>
+                <td>最終評估</td>
+                <td class="mono">Evaluator</td>
+                <td class="highlight">~25 分鐘</td>
+                <td class="highlight">~$20</td>
+                <td>確認問題是否修復完畢</td>
+              </tr>
+              <tr>
+                <td><strong>合計</strong></td>
+                <td></td>
+                <td class="highlight"><strong>~5.8 小時</strong></td>
+                <td class="highlight"><strong>~$193</strong></td>
+                <td></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════
+           SECTION 5: 失敗模式
+           ════════════════════════════ -->
+      <section class="article-section" id="failure-modes" aria-labelledby="failure-modes-title">
+        <h2 class="section-title" id="failure-modes-title">兩大失敗模式與解法</h2>
+
+        <p>
+          在 Harness 的開發過程中，我遇到了兩個最常見的系統性失敗模式。這兩個問題幾乎在每個長時間任務中都會出現，需要在架構層面徹底解決，而不是靠事後 patch。
+        </p>
+
+        <div class="failure-grid" role="list" aria-label="兩大失敗模式說明卡">
+          <article class="failure-card" role="listitem" aria-labelledby="failure-1-title">
+            <div class="failure-card-num" aria-hidden="true">01</div>
+            <h3 class="failure-card-title" id="failure-1-title">Context Window 失去連貫性</h3>
+            <p class="failure-card-desc">
+              當 Generator 在長任務中累積了大量 context，它開始無法清楚「記住」早期的決策。它可能重複已做過的工作，或在不知情的情況下覆蓋掉之前已確認正確的程式碼。這種退化往往是漸進的，很難在當下察覺。
+            </p>
+            <div class="failure-solution">
+              <p class="failure-solution-label">解法</p>
+              <p class="failure-solution-text">
+                在每次衝刺結束後強制執行 <strong>Context Reset</strong>：清空 Generator 的對話歷史，只保留當前衝刺的 Sprint Contract 與關鍵摘要，從乾淨狀態重新開始。
+              </p>
+            </div>
+          </article>
+
+          <article class="failure-card" role="listitem" aria-labelledby="failure-2-title">
+            <div class="failure-card-num" aria-hidden="true">02</div>
+            <h3 class="failure-card-title" id="failure-2-title">自我評估偏差（Self-Evaluation Bias）</h3>
+            <p class="failure-card-desc">
+              讓同一個 Agent 既寫程式碼又自我審查，會產生系統性偏差。Agent 往往只會用自己「已知的思路」去尋找問題，而且會傾向於給自己的輸出打高分——即使輸出中存在明顯問題。
+            </p>
+            <div class="failure-solution">
+              <p class="failure-solution-label">解法</p>
+              <p class="failure-solution-text">
+                引入獨立的 <strong>Evaluator Agent</strong>，它在完全隔離的 context 下運作，不知道 Generator 的「設計意圖」，只評估最終輸出的實際品質與正確性。
+              </p>
+            </div>
+          </article>
+        </div>
+
+        <h3 class="subsection-title" id="bug-cases">Evaluator 發現的真實 Bug 案例</h3>
+
+        <p>
+          以下是 Evaluator Agent 在一次實際執行中發現的 Bug 清單（節錄），展示了獨立評估的實際效果：
+        </p>
+
+        <div class="table-wrapper" role="region" aria-label="Evaluator 發現的 Bug 案例表格">
+          <table>
+            <caption style="display:none">Evaluator Agent 發現的 Bug 清單</caption>
+            <thead>
+              <tr>
+                <th scope="col">Bug 編號</th>
+                <th scope="col">類別</th>
+                <th scope="col">描述</th>
+                <th scope="col">嚴重性</th>
+                <th scope="col">狀態</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">#001</td>
+                <td>功能性</td>
+                <td>行動裝置上的漢堡選單點擊無反應，事件監聽器未正確綁定</td>
+                <td>高</td>
+                <td class="status-pass">已修復</td>
+              </tr>
+              <tr>
+                <td class="mono">#002</td>
+                <td>無障礙設計</td>
+                <td>所有互動按鈕缺少 <code>aria-label</code>，螢幕閱讀器無法識別</td>
+                <td>高</td>
+                <td class="status-pass">已修復</td>
+              </tr>
+              <tr>
+                <td class="mono">#003</td>
+                <td>視覺設計</td>
+                <td>深色模式下按鈕 hover 狀態對比度不足，不符合 WCAG AA 標準</td>
+                <td>中</td>
+                <td class="status-pass">已修復</td>
+              </tr>
+              <tr>
+                <td class="mono">#004</td>
+                <td>效能</td>
+                <td>scroll 事件監聽器未使用 <code>passive: true</code>，導致捲動卡頓</td>
+                <td>中</td>
+                <td class="status-pass">已修復</td>
+              </tr>
+              <tr>
+                <td class="mono">#005</td>
+                <td>功能性</td>
+                <td>目錄高亮邏輯在快速捲動時出現跳動，判斷閾值設定有誤</td>
+                <td>低</td>
+                <td class="status-pass">已修復</td>
+              </tr>
+              <tr>
+                <td class="mono">#006</td>
+                <td>RWD</td>
+                <td>375px 寬度下資料比較卡片溢出視窗邊界</td>
+                <td>中</td>
+                <td class="status-fail">待修復</td>
+              </tr>
+              <tr>
+                <td class="mono">#007</td>
+                <td>功能性</td>
+                <td>FAQ 手風琴鍵盤操作無效，僅支援滑鼠點擊</td>
+                <td>高</td>
+                <td class="status-pass">已修復</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════
+           SECTION 6: 全文翻譯精選
+           ════════════════════════════ -->
+      <section class="article-section" id="full-translation" aria-labelledby="full-translation-title">
+        <h2 class="section-title" id="full-translation-title">全文精選翻譯</h2>
+
+        <h3 class="subsection-title" id="translation-intro">為什麼是 Harness？</h3>
+
+        <p>
+          「Harness」這個詞，字面意思是「挽具」——馬匹的套繩。這個比喻蠻貼切的：我們不是要讓 AI 自由奔跑，而是要給它一套「套繩」，讓它的能量可以被引導、被約束在正確的方向上，而不是漫無目的地亂跑。
+        </p>
+
+        <p>
+          整個 Harness 的設計哲學，核心是「<strong>信任但驗證</strong>」。我們相信 Generator 有能力完成任務，但我們不假設它一定做對了——所以每一輪都要有獨立的 Evaluator 來確認。
+        </p>
+
+        <h3 class="subsection-title" id="translation-impl">實作細節：orchestration 的複雜性</h3>
+
+        <p>
+          Harness 的 orchestration（<abbr title="編排">orchestration</abbr>，指多 Agent 的協調排程）是整個架構最難搞的部分。你需要處理的問題包括：
+        </p>
+
+        <ul class="key-points" role="list" aria-label="Orchestration 需要處理的問題清單">
+          <li>各個 Agent 之間怎麼傳遞資訊？（傳什麼、傳多少、怎麼格式化）</li>
+          <li>當 Generator 在某個衝刺卡住了，Planner 要怎麼判斷是重試還是跳過？</li>
+          <li>Evaluator 的回饋怎麼轉換成 Planner 下一輪的行動指令？</li>
+          <li>整個系統怎麼優雅地處理中途失敗的情況？</li>
+        </ul>
+
+        <p>
+          現在，<code>Claude Agent SDK</code> 提供了很多開箱即用的基礎設施來處理這些問題，讓開發者不用從零開始搭建 Agent 間的通訊機制。但即便如此，orchestration 邏輯還是需要認真設計——這邊沒有捷徑。
+        </p>
+
+        <h3 class="subsection-title" id="translation-lessons">核心學到的教訓</h3>
+
+        <p>
+          整個 Harness 的開發過程，我覺得最值得記下來的一句話是：
+        </p>
+
+        <div class="callout callout-amber">
+          <p class="callout-label">關鍵洞察</p>
+          <p>
+            「<strong>Agent 的能力上限，不只取決於模型本身，更取決於你給它設計的任務結構。</strong>」一個爛的任務結構，會讓最強的模型也表現糟糕；一個好的任務結構，可以讓模型超越你的預期。
+          </p>
+        </div>
+
+        <p>
+          Sprint Contract 的設計、context reset 的時機、Evaluator 的評分標準——這些都是「任務結構」的一部分。花時間把這些設計好，遠比一直換更強的模型更有效。
+        </p>
+
+        <h3 class="subsection-title" id="translation-context-anxiety">Context Anxiety 的深層原因</h3>
+
+        <p>
+          「<code>context anxiety</code>」這個現象，在更早期的模型中非常明顯。當 context window 快要填滿時，模型的行為會開始改變：它會開始「倉促地」想要結束任務，或者開始做一些不合理的省略，以避免 context 超出限制。
+        </p>
+
+        <p>
+          這就像一個工人在工時快結束時，開始草草了事——不是因為他不在乎品質，而是因為他感覺到「時間不夠了」的壓力。Opus 4.6 消除這個問題的方式，是從根本上改善了模型在長 context 下的穩定性，讓它不再對 context 長度產生焦慮。
+        </p>
+
+        <h3 class="subsection-title" id="translation-cost">成本考量與適用場景</h3>
+
+        <p>
+          一次完整的 Harness 執行要花大約 $200 美元——這聽起來很貴，但要放在正確的比較框架裡來看。這相當於雇用一位資深工程師花半天到一天的時間，完成一個完整的功能模組開發。
+        </p>
+
+        <p>
+          Harness 最適合的場景，是那種「任務本身有足夠複雜度和品質要求，讓反覆迭代變得有意義」的情況。如果你只是要改一個小 bug 或加一個簡單功能，Solo Agent 的 $9 方案就夠了。
+        </p>
+      </section>
+
+      <hr class="section-divider" aria-hidden="true" />
+
+      <!-- ════════════════════════════
+           SECTION 7: 結語與連結
+           ════════════════════════════ -->
+      <section class="article-section" id="conclusion" aria-labelledby="conclusion-title">
+        <h2 class="section-title" id="conclusion-title">核心結論</h2>
+
+        <ul class="key-points" role="list" aria-label="文章核心結論清單">
+          <li>多智能體架構（Planner + Generator + Evaluator）能讓 AI 在長時間任務中保持品質，遠超單一 Agent 能達到的效果。</li>
+          <li>GAN 的對抗式精進機制是 Harness 設計的核心靈感——Generator 與 Evaluator 的分工，正是「生成」與「判別」的架構映射。</li>
+          <li>Sprint Contract 和 Context Reset 是解決長任務退化問題的關鍵機制，缺一不可。</li>
+          <li>Opus 4.6 的出現，消除了 context anxiety 這個長期困擾多 Agent 系統的根本問題。</li>
+          <li>成本差異（$9 vs. $200）反映的是「品質等級」的差異，而非「用途相似但貴了幾倍」——這是兩種不同定位的工具。</li>
+        </ul>
+
+        <h3 class="subsection-title" id="links">延伸閱讀與相關連結</h3>
+
+        <nav aria-label="延伸閱讀與相關資源連結">
+          <div class="links-grid">
+            <a
+              class="link-card"
+              href="https://www.anthropic.com/engineering"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="前往 Anthropic 工程部落格（在新分頁開啟）"
+            >
+              <span class="link-card-icon" aria-hidden="true">📝</span>
+              <div>
+                <div class="link-card-title">Anthropic Engineering Blog</div>
+                <div class="link-card-desc">原文出處：Anthropic 官方工程部落格</div>
+              </div>
+            </a>
+            <a
+              class="link-card"
+              href="https://docs.anthropic.com/claude/docs/agent-sdk"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="前往 Claude Agent SDK 官方文件（在新分頁開啟）"
+            >
+              <span class="link-card-icon" aria-hidden="true">🛠️</span>
+              <div>
+                <div class="link-card-title">Claude Agent SDK</div>
+                <div class="link-card-desc">文中提及的 Agent 開發工具套件官方文件</div>
+              </div>
+            </a>
+            <a
+              class="link-card"
+              href="https://claude.ai/code"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="前往 Claude Code 介紹頁面（在新分頁開啟）"
+            >
+              <span class="link-card-icon" aria-hidden="true">💻</span>
+              <div>
+                <div class="link-card-title">Claude Code</div>
+                <div class="link-card-desc">Harness 架構的宿主環境，AI 程式開發助手</div>
+              </div>
+            </a>
+            <a
+              class="link-card"
+              href="https://arxiv.org/abs/1406.2661"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="前往 GAN 原始論文（在新分頁開啟）"
+            >
+              <span class="link-card-icon" aria-hidden="true">📄</span>
+              <div>
+                <div class="link-card-title">GAN 原始論文</div>
+                <div class="link-card-desc">Goodfellow et al. (2014) 提出的生成對抗網路架構</div>
+              </div>
+            </a>
+          </div>
+        </nav>
+
+        <h3 class="subsection-title" id="acknowledgements">致謝</h3>
+
+        <p>
+          原文作者 Prithvi Rajasekaran 感謝以下 Anthropic 同仁對 Harness 系統的開發與本文撰寫的貢獻：
+        </p>
+
+        <ul class="ack-list" role="list" aria-label="致謝名單">
+          <li>Alex Albert</li>
+          <li>Erik Schluntz</li>
+          <li>Steven Heidel</li>
+          <li>Barry Zhang</li>
+          <li>Claude Opus 4.6 本身</li>
+        </ul>
+
+        <p style="margin-top: 1rem;">
+          （繁體中文翻譯版由 Claude 協助翻譯，保留技術用語的英文原文對照，以符合台灣技術社群的閱讀習慣。）
+        </p>
+      </section>
+
+      <hr class="section-divider" aria-hidden="true" />
+
+      <!-- ════════════════════════════
+           SECTION 8: FAQ Accordion
+           ════════════════════════════ -->
+      <section class="article-section" id="faq" aria-labelledby="faq-title">
+        <h2 class="section-title" id="faq-title">常見問題 FAQ</h2>
+        <p>對文章內容有疑問？以下是最常見的問題解答。</p>
+
+        <div
+          class="faq-section"
+          role="list"
+          aria-label="文章常見問題列表"
+        >
+
+          <div class="faq-item" role="listitem" id="faq-1">
+            <button
+              class="faq-question"
+              type="button"
+              aria-expanded="false"
+            >
+              <span>什麼是 context anxiety（脈絡焦慮）？</span>
+              <svg class="faq-chevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" focusable="false">
+                <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
+              </svg>
+            </button>
+            <div class="faq-answer" role="region">
+              <div class="faq-answer-inner">
+                <p>
+                  Context anxiety 是指 AI 模型在 context window 接近容量上限時，開始出現的行為退化現象。模型會感覺到「空間不夠了」的壓力，進而開始倉促結束任務、省略重要步驟，或做出不合邏輯的決策。這個問題在早期模型（如 Claude 3）的長任務中非常普遍，但 Opus 4.6 已從根本上解決了這個問題。
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="faq-item" role="listitem" id="faq-2">
+            <button
+              class="faq-question"
+              type="button"
+              aria-expanded="false"
+            >
+              <span>Sprint Contract（衝刺契約）具體長什麼樣子？</span>
+              <svg class="faq-chevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" focusable="false">
+                <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
+              </svg>
+            </button>
+            <div class="faq-answer" role="region">
+              <div class="faq-answer-inner">
+                <p>
+                  Sprint Contract 是一份結構化的文字文件，通常由 Planner 以 Markdown 格式生成。它包含以下幾個部分：（1）本次衝刺的具體任務清單（帶驗收標準）；（2）被允許修改的檔案範圍；（3）不能改動的既有行為；（4）預期的完成狀態描述。它的作用是讓 Generator 在執行時有明確的邊界感，知道何時算「完成」。
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="faq-item" role="listitem" id="faq-3">
+            <button
+              class="faq-question"
+              type="button"
+              aria-expanded="false"
+            >
+              <span>為什麼 Evaluator 要完全獨立運作，不能共享 context？</span>
+              <svg class="faq-chevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" focusable="false">
+                <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
+              </svg>
+            </button>
+            <div class="faq-answer" role="region">
+              <div class="faq-answer-inner">
+                <p>
+                  如果 Evaluator 看過 Generator 的完整工作過程，它就會「知道」Generator 的設計意圖，這會讓它在評估時產生偏差——傾向於從 Generator 的角度去「理解」程式碼，而不是從一個純粹的使用者或審查者角度去判斷。隔離 context 確保 Evaluator 只評估最終輸出，不受「我知道他想做什麼」的干擾。
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="faq-item" role="listitem" id="faq-4">
+            <button
+              class="faq-question"
+              type="button"
+              aria-expanded="false"
+            >
+              <span>$200 的成本值得嗎？什麼樣的任務適合用 Full Harness？</span>
+              <svg class="faq-chevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" focusable="false">
+                <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
+              </svg>
+            </button>
+            <div class="faq-answer" role="region">
+              <div class="faq-answer-inner">
+                <p>
+                  Full Harness 最適合的場景是：（1）任務複雜度夠高，需要多輪迭代才能達到品質要求；（2）輸出品質有明確的評估標準（如設計評分、功能完整性）；（3）人工替代成本遠高於 $200（例如需要資深工程師花一整天）。對於小型修改、單一功能實作，Solo Agent ($9) 通常就夠用了。
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="faq-item" role="listitem" id="faq-5">
+            <button
+              class="faq-question"
+              type="button"
+              aria-expanded="false"
+            >
+              <span>Compaction（脈絡壓縮）和 Context Reset 有什麼差別？</span>
+              <svg class="faq-chevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" focusable="false">
+                <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
+              </svg>
+            </button>
+            <div class="faq-answer" role="region">
+              <div class="faq-answer-inner">
+                <p>
+                  Context Reset 是「砍掉重練」：完全清空 context，讓 Agent 從乾淨狀態開始新任務。Compaction 是「濃縮保留」：把長 context 中的重要決策和資訊，用更少的 token 重新摘要，保留關鍵知識的同時釋放空間。兩者都是管理長任務 context 的工具，但使用場景不同——Reset 用在衝刺邊界，Compaction 用在同一衝刺內 context 接近上限時。
+                </p>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Footer -->
+  <footer role="contentinfo">
+    <p>
+      本文翻譯自 Anthropic Engineering Blog &middot;
+      原作者 Prithvi Rajasekaran &middot;
+      繁體中文翻譯版，保留原文技術術語英文對照
+    </p>
+    <p style="margin-top: 0.5rem; font-size: 0.75rem;">
+      © Anthropic &mdash; 翻譯內容僅供學習參考，版權歸原作者所有
+    </p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
